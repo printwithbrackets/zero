@@ -19,8 +19,8 @@ class $modify(GJBaseGameLayer) {
         auto play = PlayLayer::get();
         auto player = m_player1;
 
-        // practice only, so nothing counts as a completion
-        if (play == this && play->m_isPracticeMode && player && !player->m_isDead) {
+        // practice only, so nothing counts as a completion for any spaceuks
+            if (play == static_cast<GJBaseGameLayer*>(this) && play->m_isPracticeMode && player && !player->m_isDead) {
             if (zero::tick % 120 == 0) {
                 log::info("x={} y={} vy={} ship={} flipped={}",
                     player->getPositionX(), player->getPositionY(),
