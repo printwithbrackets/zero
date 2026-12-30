@@ -15,23 +15,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Build Android64 mod
+      - name: Build Zero
+        id: build
         uses: geode-sdk/build-geode-mod@main
         with:
           target: Android64
-          combine: true
 
-  package:
-    name: Package builds
-    runs-on: ubuntu-latest
-    needs: [build]
-
-    steps:
-      - uses: geode-sdk/build-geode-mod/combine@main
-        id: build
-
-      - name: Upload Android64 build
+      - name: Upload Zero
         uses: actions/upload-artifact@v7
         with:
-          name: Zero-Android64
+          name: codetax.zero
           path: ${{ steps.build.outputs.build-output }}
