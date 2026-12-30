@@ -1,0 +1,9 @@
+{
+	"geode": "6.1.0",
+	"gd": { "android": "2.2091" },
+	"id": "codetax.zero",
+	"name": "Zero",
+	"version": "v0.1.0",
+	"developer": "codetax",
+	"description": "An AI using the Reinforced Learning method plays gd"
+}
