@@ -11,11 +11,17 @@ namespace zero {
     float best = 0.f;
     bool loaded = false;
 
+    // Geode's path type doesn't convert to std::filesystem::path by itself
+    std::filesystem::path brainFile() {
+        auto text = (Mod::get()->getSaveDir() / "brain.bin").string();
+        return std::filesystem::path(std::u8string(text.begin(), text.end()));
+    }
+
     Agent& agent() {
         static Agent a;
         if (!loaded) {
             loaded = true;
-            a.load(Mod::get()->getSaveDir() / "brain.bin");
+            a.load(brainFile());
         }
         return a;
     }
@@ -101,7 +107,7 @@ class $modify(PlayLayer) {
         float percent = this->getCurrentPercent();
         zero::best = std::max(zero::best, percent);
         log::info("attempt {}: {:.2f}% (best {:.2f}%)", agent.episodes, percent, zero::best);
-        if (agent.episodes % 25 == 0) agent.save(Mod::get()->getSaveDir() / "brain.bin");
+        if (agent.episodes % 25 == 0) agent.save(zero::brainFile());
     }
 
     void resetLevel() {
