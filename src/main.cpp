@@ -187,9 +187,9 @@ class $modify(ZeroPlayLayer, PlayLayer) {
         CCLabelBMFont* label = nullptr;
     };
 
-    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
         zero::agent.reset();
-        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+        if (!PlayLayer::init(level, dontCreateObjects)) return false;
 
         // one brain per level. Geode's path type doesn't convert by itself, hence the string
         auto name = fmt::format("brain3_{}.bin", level->m_levelID.value());
