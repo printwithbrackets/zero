@@ -448,7 +448,6 @@ class $modify(ZeroPause, PauseLayer) {
                 zero::agent = std::make_unique<zero::Agent>();
                 std::error_code error;
                 std::filesystem::remove(zero::file, error);
-                zero::best
                 zero::bestPercent = 0.f;
                 zero::arcs.clear();
                 // sit out until the next respawn
