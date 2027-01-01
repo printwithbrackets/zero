@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -65,6 +66,21 @@ namespace zero {
         std::deque<Step> memory, fatal;
         // moves from the furthest attempt, so a good click isn't lost after the next death
         std::vector<std::pair<State, int>> run, proven;
+        // dead ends: for a spot, bit 1 = "not pressing there dies", bit 2 = "pressing there dies"
+        std::unordered_map<std::uint64_t, std::uint8_t> dead;
+        std::vector<std::pair<std::uint64_t, int>> trail;
+
+        // blame the last choice. if both choices at a spot die, the spot is hopeless,
+        // so blame the choice that led into it, and so on backwards
+        void backtrack() {
+            for (auto it = trail.rbegin(); it != trail.rend(); ++it) {
+                auto& bits = dead[it->first];
+                bits |= 1 << it->second;
+                if (bits != 3) return;
+            }
+            // everything looks impossible, so some mark must be wrong. start this memory over
+            if (!trail.empty()) dead.clear();
+        }
         int decisions = 0, updates = 0;
 
         void adam(int from, int count, float step) {
@@ -160,12 +176,14 @@ namespace zero {
             }
             while (fatal.size() > 1000) fatal.pop_front();
             episodes++;
-            for (int i = 0; i < 24; i++) batch(8);
+            for (int i = 0; i < training; i++) batch(8);
             return true;
         }
 
     public:
         int episodes = 0;
+        int training = 48;       // batches after each death
+        bool useMemory = true;   // the dead-end memory
         float bestX = 0.f;   // furthest point reached
         int sinceBest = 0;   // attempts since that improved
 
@@ -177,11 +195,14 @@ namespace zero {
         }
 
         // returns 1 to press, 0 to leave the button up
-        int act(State const& s, float explore, float pressChance) {
+        int act(State const& s, float explore, float pressChance, std::uint64_t spot) {
             if (pending.size() == NSTEP) settle(&s);
             Hidden h;
             auto q = forward(net, s, h);
             int a = unit(rng) < explore ? unit(rng) < pressChance : q[1] > q[0];
+            // never repeat a choice already known to die from this spot
+            if (auto it = dead.find(spot); useMemory && it != dead.end() && it->second != 3 && (it->second & (1 << a))) a = 1 - a;
+            trail.push_back({spot, a});
             pending.push_back({s, a, ALIVE});
             if (run.size() < 20000) run.push_back({s, a});
             if (++decisions % 8 == 0) batch(4);
@@ -189,10 +210,10 @@ namespace zero {
         }
 
         // explore very little where it already survives, and much more near where it keeps dying
-        float exploration(float x) const {
-            float frontier = bestX * (sinceBest > 150 ? 0.6f : 0.85f);
-            if (x < frontier) return 0.003f;
-            return std::max(0.03f, 0.15f * (1.f - episodes / 3000.f));
+        float exploration(float x, float safe, float wild, float start) const {
+            // if it has been stuck for a while, start experimenting earlier
+            float frontier = bestX * (sinceBest > 150 ? start * 0.7f : start);
+            return x < frontier ? safe : wild;
         }
 
         bool died(float x) {
@@ -200,14 +221,16 @@ namespace zero {
             // as far as ever: keep everything except the last moves, which led to the death
             if (x >= bestX - 15.f && run.size() > 10) proven.assign(run.begin(), run.end() - 10);
             run.clear();
+            if (useMemory) backtrack();
+            trail.clear();
             finish(-1.f);
             if (x > bestX + 15.f) { bestX = x; sinceBest = 0; }
             else sinceBest++;
             return true;
         }
 
-        void completed() { proven = run; run.clear(); finish(1.f); }
-        void forget() { pending.clear(); run.clear(); }
+        void completed() { proven = run; run.clear(); trail.clear(); finish(1.f); }
+        void forget() { pending.clear(); run.clear(); trail.clear(); }
 
         void save(std::filesystem::path const& file) const {
             auto temp = file;
@@ -217,6 +240,9 @@ namespace zero {
                 auto put = [&](auto const& x) { out.write(reinterpret_cast<char const*>(&x), sizeof x); };
                 put(MAGIC); put(episodes); put(bestX); put(sinceBest);
                 out.write(reinterpret_cast<char const*>(net.data()), PARAMS * sizeof(float));
+                std::uint32_t count = static_cast<std::uint32_t>(dead.size());
+                put(count);
+                for (auto const& [spot, bits] : dead) { put(spot); put(bits); }
                 if (!out) return;
             }
             std::error_code error;
@@ -234,6 +260,13 @@ namespace zero {
             if (!in || magic != MAGIC) return;
             net = target = read;
             episodes = count; bestX = best; sinceBest = stale;
+            std::uint32_t spots = 0;
+            get(spots);
+            for (std::uint32_t n = 0; in && n < spots; n++) {
+                std::uint64_t spot = 0; std::uint8_t bits = 0;
+                get(spot); get(bits);
+                if (in) dead[spot] = bits;
+            }
         }
     };
 }
