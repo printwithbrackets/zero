@@ -1,15 +1,88 @@
-
 {
-  "geode": "6.1.0",
-  "gd": {
-    "win": "2.2091",
-    "mac": "2.2091",
-    "ios": "2.2091",
-    "android": "2.2091"
-  },
-  "id": "codetax.zero",
-  "name": "Zero",
-  "version": "v0.1.0",
-  "developer": "codetax",
-  "description": "An AI using the Reinforcement Learning method plays GD"
+    "geode": "6.1.0",
+    "gd": {
+        "win": "2.2091",
+        "mac": "2.2091",
+        "ios": "2.2091",
+        "android": "2.2091"
+    },
+    "id": "codetax.zero",
+    "name": "Zero",
+    "version": "v0.2.0",
+    "developer": "codetax",
+    "description": "An AI using the Reinforcement Learning method plays GD",
+    "settings": {
+        "enabled": {
+            "type": "bool",
+            "name": "Zero is playing",
+            "description": "Turn off to play practice mode yourself.",
+            "default": true
+        },
+        "death-memory": {
+            "type": "bool",
+            "name": "Death memory",
+            "description": "Don't repeat choices that already died. This is trial-and-error search.",
+            "default": true
+        },
+        "show-sight": {
+            "type": "bool",
+            "name": "Show what it sees",
+            "description": "Boxes, jump curve and press dot.",
+            "default": true
+        },
+        "show-counter": {
+            "type": "bool",
+            "name": "Show attempt counter",
+            "description": "",
+            "default": true
+        },
+        "safe-randomness": {
+            "type": "float",
+            "name": "Randomness in parts it knows",
+            "description": "0 = never random. 0.01 = 1% of decisions.",
+            "default": 0.003,
+            "min": 0.0,
+            "max": 0.2
+        },
+        "frontier-randomness": {
+            "type": "float",
+            "name": "Randomness where it dies",
+            "description": "How much it experiments near its furthest point.",
+            "default": 0.1,
+            "min": 0.0,
+            "max": 1.0
+        },
+        "frontier-start": {
+            "type": "float",
+            "name": "Where experimenting starts",
+            "description": "As a fraction of the furthest point. 0 = everywhere.",
+            "default": 0.85,
+            "min": 0.0,
+            "max": 1.0
+        },
+        "press-chance": {
+            "type": "float",
+            "name": "Random press chance",
+            "description": "When acting randomly, how often it presses.",
+            "default": 0.4,
+            "min": 0.0,
+            "max": 1.0
+        },
+        "reaction-ticks": {
+            "type": "int",
+            "name": "Reaction time (ticks)",
+            "description": "Ticks between decisions. Lower is more precise and heavier.",
+            "default": 4,
+            "min": 1,
+            "max": 12
+        },
+        "training": {
+            "type": "int",
+            "name": "Training per death",
+            "description": "More learns harder from each death, but can stutter.",
+            "default": 48,
+            "min": 0,
+            "max": 128
+        }
+    }
 }
