@@ -3,6 +3,7 @@
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/ui/GeodeUI.hpp>
+#include <algorithm>
 #include <map>
 #include <memory>
 
@@ -16,6 +17,10 @@ namespace zero {
     bool holding = false;
     // set when you have been playing, so your moves and deaths are never learned from
     bool paused = false;
+    // teaching: you play and it watches
+    bool teaching = false, userDown = false, userPressed = false, waiting = false;
+    State shownState;
+    std::uint64_t shownSpot = 0;
     CCLabelBMFont* label = nullptr;
 
     bool flag(char const* name) { return Mod::get()->getSettingValue<bool>(name); }
@@ -86,7 +91,7 @@ namespace zero {
     std::vector<std::pair<CCRect, int>> seen;
 
     void showSight(PlayerObject* p, bool jumpHits, bool pressing, float ahead, float rise,
-        bool holdHits, bool releaseHits) {
+        bool holdHits, bool releaseHits, float arcEnd) {
         if (!draw) return;
         draw->clear();
         ccColor4F colors[3] = {{0.2f, 0.6f, 1.f, 1.f}, {1.f, 0.2f, 0.2f, 1.f}, {1.f, 0.9f, 0.1f, 1.f}};
@@ -120,19 +125,50 @@ namespace zero {
         from = CCPoint{from.x + direction * ahead, from.y + up * rise};
         CCPoint last = from;
         for (int n = 1; n <= 12; n++) {
-            float t = n / 12.f;
+            float t = n / 12.f * arcEnd / arc.length;
             CCPoint next{from.x + direction * arc.length * t, from.y + up * 4.f * arc.height * t * (1.f - t)};
             draw->drawSegment(last, next, 0.8f, color);
             last = next;
         }
     }
 
+    // fake orbs: for each orb, compare how far it gets using it against skipping it
+    struct OrbTest { float x = 0.f, reach[2] = {0.f, 0.f}; int fails[2] = {0, 0}; int skip = 0; };
+    std::map<GameObject*, OrbTest> orbs;
+    std::vector<GameObject*> met;   // orbs reached in this attempt
+
+    bool skipping(GameObject* orb, float orbX) {
+        if (!orb) return false;
+        OrbTest& test = orbs[orb];
+        test.x = orbX;
+        if (std::find(met.begin(), met.end(), orb) == met.end()) met.push_back(orb);
+        return test.skip == 1;
+    }
+
+    // call on every death
+    void judgeOrbs(float deathX) {
+        for (auto orb : met) {
+            OrbTest& test = orbs[orb];
+            int way = test.skip;
+            test.reach[way] = std::max(test.reach[way], deathX);
+            // dying long after an orb says nothing bad about the choice made there
+            if (deathX - test.x > 450.f || ++test.fails[way] < 6) continue;
+            if (test.fails[1 - way] == 0) test.skip = 1 - way;   // try the other way
+            else test.skip = test.reach[1] > test.reach[0];
+            if (test.fails[0] >= 18 && test.fails[1] >= 18) test = {test.x};   // still stuck: start over
+        }
+        met.clear();
+    }
+
     struct View {
         State state;
         bool orbClose = false;
+        GameObject* orb = nullptr;   // the orb in reach
+        float orbX = 0.f;
         bool jumpHits = false;
         float ahead = 0.f, rise = 0.f;   // where the jump being judged would start
         bool holdHits = false, releaseHits = false;   // wave paths
+        float arcEnd = 0.f;                           // where the jump curve lands or crashes
     };
 
     View look(CCArray* objects, PlayerObject* p, PlayerObject* second) {
@@ -149,11 +185,14 @@ namespace zero {
             view.ahead = std::max(0.f, arc.length - std::abs(from.x - flight.x));
             view.rise = (flight.y - from.y) * up;
         }
+        struct Box { float left, right, low, high; };
+        std::vector<Box> blocks, spikes;   // what the jump curve can land on or hit
         float floorGap = 135.f, ceilingGap = 135.f, otherHazard = 450.f;
 
         for (auto object : CCArrayExt<GameObject*>(objects)) {
             auto type = object->m_objectType;
-            if (type == GameObjectType::Decoration || object->m_isTrigger || object->m_isGroupDisabled) continue;
+            if (type == GameObjectType::Decoration || object->m_isTrigger || object->m_isGroupDisabled
+                || object->m_isNoTouch) continue;   // no-touch objects are pure decoration
 
             float rough = object->getPositionX() - from.x;
             if (rough < -600.f || rough > 600.f) continue;
@@ -173,13 +212,12 @@ namespace zero {
             if (kind == 1 && arc.length > 0.f) {
                 auto touches = [&](float height) { return low < height + half && high > height - half; };
                 if (right > -half && left < 60.f + half && touches(0.f)) runHits = true;
-                // would a jump started now pass through this hazard?
-                float from_ = std::max(0.f, left - view.ahead - half), to = std::min(arc.length, right - view.ahead + half);
-                for (int n = 0; from_ <= to && n <= 4; n++) {
-                    float t = (from_ + (to - from_) * n / 4.f) / arc.length;
-                    if (touches(view.rise + 4.f * arc.height * t * (1.f - t))) jumpHits = true;
-                }
                 if (left - half < arc.length + 30.f && right + half > arc.length && touches(0.f)) landHits = true;
+            }
+
+            if (arc.length > 0.f && right > -30.f && left < 600.f) {
+                if (kind == 1) spikes.push_back({left, right, low, high});
+                else if (type == GameObjectType::Solid) blocks.push_back({left, right, low, high});
             }
 
             bool slopeBlock = type == GameObjectType::Slope;   // its box is too rough to judge
@@ -193,7 +231,11 @@ namespace zero {
                 }
             }
 
-            if (kind == 2 && right > -30.f && left < 60.f && high > -90.f && low < 90.f) view.orbClose = true;
+            if (kind == 2 && right > -30.f && left < 60.f && high > -90.f && low < 90.f) {
+                view.orbClose = true;
+                view.orb = object;
+                view.orbX = object->getPositionX();
+            }
 
             if (kind == 0 && left < 15.f && right > -15.f) {
                 if (high <= 0.f) floorGap = std::min(floorGap, -high);
@@ -223,6 +265,35 @@ namespace zero {
                     if (high <= bottom || low >= bottom + 30.f) continue;
                     grid[(c * ROWS + r) * KINDS + kind] = 1;
                 }
+            }
+        }
+
+        // follow the jump a few units at a time until it lands on something or hits something
+        if (arc.length > 0.f) {
+            float before = view.rise;
+            for (float dx = 3.f; dx <= arc.length * 2.5f; dx += 3.f) {
+                float t = dx / arc.length;
+                float x = view.ahead + dx;
+                float height = view.rise + 4.f * arc.height * t * (1.f - t);
+                view.arcEnd = dx;
+                auto across = [&](Box const& b) { return x + half > b.left && x - half < b.right; };
+
+                bool landed = false;
+                if (t > 0.5f) {
+                    // coming down onto the top of a block, or back to the level's floor
+                    for (auto const& b : blocks)
+                        if (across(b) && before - half >= b.high - 9.f && height - half <= b.high) landed = true;
+                    if (!p->m_isUpsideDown && from.y + height <= 105.f) landed = true;
+                }
+                if (landed) break;
+
+                for (auto const& b : spikes)
+                    if (across(b) && height + half > b.low && height - half < b.high) jumpHits = true;
+                // running into the side or underside of a block
+                for (auto const& b : blocks)
+                    if (across(b) && height + half > b.low + 5.f && height - half < b.high - 9.f) jumpHits = true;
+                if (jumpHits) break;
+                before = height;
             }
         }
 
@@ -299,6 +370,14 @@ namespace zero {
 }
 
 class $modify(GJBaseGameLayer) {
+    void handleButton(bool down, int button, bool isPlayer1) {
+        if (zero::teaching && button == 1 && isPlayer1) {
+            zero::userDown = down;
+            if (down) zero::userPressed = true;
+        }
+        GJBaseGameLayer::handleButton(down, button, isPlayer1);
+    }
+
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         auto play = PlayLayer::get();
         auto player = m_player1;
@@ -306,7 +385,9 @@ class $modify(GJBaseGameLayer) {
         // practice only, so nothing counts as a completion for spaceuks
         if (zero::agent && play == static_cast<GJBaseGameLayer*>(this) && play->m_isPracticeMode
             && player && !player->m_isDead) {
-            bool enabled = zero::flag("enabled");
+            // switching teaching on or off takes effect at the next respawn
+            if (zero::flag("teach") != zero::teaching) zero::paused = true;
+            bool enabled = zero::teaching || zero::flag("enabled");
             if (zero::label) zero::label->setVisible(enabled && zero::flag("show-counter"));
             if (!enabled) {
                 // let go once, then keep out of the way
@@ -331,10 +412,30 @@ class $modify(GJBaseGameLayer) {
                 // the robot's jump height depends on how long the button stays down
                 bool canAct = flying || player->m_isOnGround || view.orbClose
                     || ((mode == zero::ROBOT || mode == zero::CUBE) && zero::holding);
+                // an orb being tested as fake: leave the button alone until past it
+                bool skipOrb = zero::flag("skip-fake-orbs") && zero::skipping(view.orb, view.orbX);
+                if (skipOrb && !player->m_isOnGround && !flying) canAct = false;
                 // in these modes what matters is the click itself, not holding
                 bool clicks = mode == zero::BALL || mode == zero::UFO || mode == zero::SPIDER
                     || mode == zero::SWING || view.orbClose;
 
+                if (zero::teaching) {
+                    // label the previous moment with what you did right after seeing it
+                    if (zero::waiting) {
+                        bool did = zero::userPressed || (!clicks && zero::userDown);
+                        zero::agent->watch(zero::shownState, did, zero::shownSpot);
+                    }
+                    zero::userPressed = false;
+                    zero::holding = zero::userDown;
+                    zero::waiting = canAct;
+                    if (canAct) {
+                        zero::shownState = view.state;
+                        zero::shownSpot = zero::spotOf(player);
+                    }
+                    if (zero::flag("show-sight")) zero::showSight(player, view.jumpHits, zero::holding,
+                        view.ahead, view.rise, view.holdHits, view.releaseHits, view.arcEnd);
+                    else if (zero::draw) zero::draw->clear();
+                } else {
                 bool press = false;
                 if (canAct) {
                     float pressChance = zero::number("press-chance") * (clicks ? 0.5f : 1.f);
@@ -355,8 +456,9 @@ class $modify(GJBaseGameLayer) {
                 if (press && zero::holding && clicks) zero::button(this, false);
                 if (press != zero::holding) zero::button(this, press);
                 if (zero::flag("show-sight")) zero::showSight(player, view.jumpHits, zero::holding, view.ahead, view.rise,
-                    view.holdHits, view.releaseHits);
+                    view.holdHits, view.releaseHits, view.arcEnd);
                 else if (zero::draw) zero::draw->clear();
+                }
             }
             zero::tick++;
         }
@@ -380,6 +482,8 @@ class $modify(ZeroPlayLayer, PlayLayer) {
         zero::agent->load(zero::file);
         zero::bestPercent = 0.f;
         zero::arcs.clear();
+        zero::orbs.clear();
+        zero::met.clear();
 
         auto label = CCLabelBMFont::create("AI: turn on practice mode", "bigFont.fnt");
         label->setScale(0.35f);
@@ -397,6 +501,10 @@ class $modify(ZeroPlayLayer, PlayLayer) {
 
     void status() {
         if (!zero::agent || !zero::label) return;
+        if (zero::teaching) {
+            zero::label->setString("TEACHING: you play, Zero watches");
+            return;
+        }
         auto text = fmt::format("AI attempt {}  best this session {:.1f}%",
             zero::agent->episodes + 1, zero::bestPercent);
         zero::label->setString(text.c_str());
@@ -406,8 +514,16 @@ class $modify(ZeroPlayLayer, PlayLayer) {
         PlayLayer::destroyPlayer(player, object);
 
         // the anticheat spike calls this too
-        if (!zero::agent || zero::paused || !zero::flag("enabled") || object == m_anticheatSpike || !m_isPracticeMode || !player->m_isDead) return;
+        if (!zero::agent || zero::paused || object == m_anticheatSpike || !m_isPracticeMode || !player->m_isDead) return;
+        if (zero::teaching) {
+            zero::agent->lessonOver(false, player->getPositionX());
+            zero::waiting = false;
+            zero::agent->save(zero::file);
+            return;
+        }
+        if (!zero::flag("enabled")) return;
         if (!zero::agent->died(player->getPositionX())) return;
+        zero::judgeOrbs(player->getPositionX());
 
         float percent = this->getCurrentPercent();
         zero::bestPercent = std::max(zero::bestPercent, percent);
@@ -416,7 +532,10 @@ class $modify(ZeroPlayLayer, PlayLayer) {
     }
 
     void levelComplete() {
-        if (zero::agent && m_isPracticeMode && !zero::paused && zero::flag("enabled")) {
+        if (zero::agent && m_isPracticeMode && !zero::paused && zero::teaching) {
+            zero::agent->lessonOver(true, m_player1->getPositionX());
+            zero::agent->save(zero::file);
+        } else if (zero::agent && m_isPracticeMode && !zero::paused && zero::flag("enabled")) {
             zero::agent->completed();
             zero::agent->save(zero::file);
             log::info("level completed on attempt {}", zero::agent->episodes);
@@ -426,11 +545,14 @@ class $modify(ZeroPlayLayer, PlayLayer) {
 
     void resetLevel() {
         zero::holding = false;
-        zero::paused = !zero::flag("enabled");
+        zero::teaching = zero::flag("teach");
+        zero::paused = !zero::teaching && !zero::flag("enabled");
+        zero::userDown = zero::userPressed = zero::waiting = false;
         zero::tick = 0;
         zero::direction = 1.f;
         zero::lastX = 0.f;
         zero::flight = {};
+        zero::met.clear();
         if (zero::agent) zero::agent->forget();
         PlayLayer::resetLevel();
         this->status();
@@ -448,6 +570,7 @@ class $modify(ZeroPlayLayer, PlayLayer) {
 class $modify(ZeroPause, PauseLayer) {
     struct Fields {
         ButtonSprite* toggle = nullptr;
+        ButtonSprite* teach = nullptr;
     };
 
     static char const* toggleText() { return zero::flag("enabled") ? "Zero: ON" : "Zero: OFF"; }
@@ -472,11 +595,20 @@ class $modify(ZeroPause, PauseLayer) {
         m_fields->toggle = static_cast<ButtonSprite*>(toggle->getNormalImage());
         this->zeroButton("Settings", middle, menu_selector(ZeroPause::onZeroSettings), menu);
         this->zeroButton("Reset AI", middle - 35.f, menu_selector(ZeroPause::onZeroReset), menu);
+        auto teach = this->zeroButton(teachText(), middle - 70.f, menu_selector(ZeroPause::onZeroTeach), menu);
+        m_fields->teach = static_cast<ButtonSprite*>(teach->getNormalImage());
     }
 
     void onZeroToggle(CCObject*) {
         Mod::get()->setSettingValue<bool>("enabled", !zero::flag("enabled"));
         m_fields->toggle->setString(toggleText());
+    }
+
+    static char const* teachText() { return zero::flag("teach") ? "Teach: ON" : "Teach: OFF"; }
+
+    void onZeroTeach(CCObject*) {
+        Mod::get()->setSettingValue<bool>("teach", !zero::flag("teach"));
+        m_fields->teach->setString(teachText());
     }
 
     void onZeroSettings(CCObject*) {
@@ -492,6 +624,7 @@ class $modify(ZeroPause, PauseLayer) {
                 std::filesystem::remove(zero::file, error);
                 zero::bestPercent = 0.f;
                 zero::arcs.clear();
+                zero::orbs.clear();
                 // sit out until the next respawn
                 zero::paused = true;
             });
