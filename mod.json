@@ -1,5 +1,5 @@
 {
-    "geode": "6.2.0",
+    "geode": "6.1.0",
     "gd": {
         "win": "2.2091",
         "mac": "2.2091",
@@ -8,7 +8,7 @@
     },
     "id": "codetax.zero",
     "name": "Zero",
-    "version": "v0.3.1",
+    "version": "v0.1.0",
     "developer": "codetax",
     "description": "An AI using the Reinforcement Learning method plays GD",
     "settings": {
@@ -101,6 +101,12 @@
             "name": "Teach mode",
             "description": "You play in practice mode and Zero learns from you.",
             "default": false
+        },
+        "follow-path": {
+            "type": "bool",
+            "name": "Follow best path",
+            "description": "Replay the best run, and let the AI take over just before where it died.",
+            "default": true
         }
     }
 }

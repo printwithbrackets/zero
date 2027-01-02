@@ -4,11 +4,12 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/ui/GeodeUI.hpp>
 #include <algorithm>
+#include <fstream>
 #include <map>
 #include <memory>
 
 #include "agent.hpp"
-#include "shapes.hpp"
+#include "shape.hpp"
 
 using namespace geode::prelude;
 
@@ -91,6 +92,87 @@ namespace zero {
     CCDrawNode* draw = nullptr;
     std::vector<std::pair<Shape, int>> seen;
 
+    // for the other modes: measure how the path bends, then draw it forwards.
+    // "slope" is height gained per unit travelled, with "up" meaning away from gravity
+    struct Motion { float lift = 0.f, fall = 0.f, kick = 0.f, limit = 0.f; };
+    std::map<std::pair<int, std::pair<int, bool>>, Motion> motions;   // by mode, speed and mini
+    struct Last { float x = 0.f, y = 0.f, slope = 0.f; int mode = -1, steps = 0; bool flipped = false, down = false; } last;
+
+    Motion& motionFor(PlayerObject* p) { return motions[{static_cast<int>(modeOf(p)), arcKey(p)}]; }
+
+    void watchMotion(PlayerObject* p) {
+        int mode = modeOf(p);
+        float x = p->getPositionX(), y = p->getPositionY();
+        float up = p->m_isUpsideDown ? -1.f : 1.f;
+        float dx = (x - last.x) * direction;
+        if (dx >= 0.f && dx < 0.3f) return;   // barely moved, wait for more
+
+        bool usable = last.mode == mode && last.flipped == p->m_isUpsideDown && dx < 20.f && !p->m_isOnGround;
+        float slope = usable ? (y - last.y) * up / dx : 0.f;
+        if (usable && std::abs(slope) < 6.f && last.steps > 0) {
+            Motion& m = motionFor(p);
+            float bend = (slope - last.slope) / dx;
+            auto blend = [](float& value, float sample) { value = value == 0.f ? sample : value * 0.9f + sample * 0.1f; };
+            bool clicked = holding && !last.down;
+            if (clicked && (mode == UFO || mode == ROBOT) && slope > 0.f) blend(m.kick, slope);
+            else if (std::abs(bend) < 0.2f) {
+                if (mode == SHIP && holding && bend > 0.f) blend(m.lift, bend);
+                // ball and swing fall towards whichever way gravity points now
+                else if (!holding || mode == BALL || mode == SWING) { if (bend < 0.f) blend(m.fall, bend); }
+            }
+            m.limit = std::max(m.limit, std::abs(slope));
+        }
+        last = {x, y, slope, mode, usable ? last.steps + 1 : 0, p->m_isUpsideDown, holding};
+    }
+
+    void drawMotion(PlayerObject* p) {
+        int mode = modeOf(p);
+        if (mode == CUBE || mode == WAVE) return;
+        CCPoint from = p->getPosition();
+        float up = p->m_isUpsideDown ? -1.f : 1.f;
+        ccColor4F green{0.2f, 1.f, 0.3f, 1.f}, red{1.f, 0.1f, 0.1f, 1.f};
+        float half = p->m_vehicleSize < 1.f ? 9.f : 15.f;
+
+        auto hit = [&](float x, float y) {
+            for (auto const& [shape, kind] : seen)
+                if (kind < 2 && shape.overlaps(x - half + 3.f, x + half - 3.f, y - half + 3.f, y + half - 3.f)) return true;
+            return false;
+        };
+
+        if (mode == SPIDER) {
+            // a click jumps straight to the first thing on the far side
+            float reach = 0.f;
+            while (reach < 130.f && !hit(0.f, reach)) reach += 5.f;
+            draw->drawSegment(from, CCPoint{from.x, from.y + up * reach}, 0.8f, green);
+            return;
+        }
+
+        Motion const& m = motionFor(p);
+        if (m.fall == 0.f) return;   // not measured yet
+
+        // pressed (1) and released (0)
+        for (int press = 0; press < 2; press++) {
+            if ((mode == SHIP && press && m.lift == 0.f) || ((mode == UFO || mode == ROBOT) && press && m.kick == 0.f)) continue;
+            float slope = last.slope, y = 0.f;
+            if (press && (mode == UFO || mode == ROBOT)) slope = m.kick;
+            CCPoint previous = from;
+            for (float x = 5.f; x <= 150.f; x += 5.f) {
+                float bend = m.fall;
+                if (press && mode == SHIP) bend = m.lift;
+                if (press && (mode == BALL || mode == SWING)) bend = -m.fall;   // gravity flips
+                if (press && mode == ROBOT && x <= 60.f) bend = 0.f;           // boost while held
+                slope += bend * 5.f;
+                if (m.limit > 0.f) slope = std::clamp(slope, -m.limit, m.limit);
+                y += slope * 5.f;
+                bool crashed = hit(x, y);
+                CCPoint now{from.x + direction * x, from.y + up * y};
+                draw->drawSegment(previous, now, 0.8f, crashed ? red : green);
+                if (crashed) break;
+                previous = now;
+            }
+        }
+    }
+
     void showSight(PlayerObject* p, bool jumpHits, bool pressing, float ahead, float rise,
         bool holdHits, bool releaseHits, float arcEnd) {
         if (!draw) return;
@@ -133,6 +215,7 @@ namespace zero {
                 draw->drawSegment(from, CCPoint{from.x + direction * 60.f, from.y + flip * side * slope * 60.f}, 0.8f, color);
             }
         }
+        drawMotion(p);
         if (modeOf(p) != CUBE) return;
         Arc arc = arcs[arcKey(p)];
         if (arc.length <= 0.f) return;
@@ -400,6 +483,53 @@ namespace zero {
         return key;
     }
 
+    // the best path so far, as button changes at exact physics steps from the level start
+    struct Path {
+        std::vector<std::pair<int, bool>> events;
+        int end = 0;       // step where that run ended
+        float reach = 0.f; // how far it got
+    };
+    Path path;
+    std::vector<std::pair<int, bool>> current;
+    bool fromStart = false, inStep = false, following = false;
+    size_t next = 0;
+    int margin = 120, fails = 0;   // how many steps before the old death the AI takes over
+
+    std::filesystem::path pathFile() {
+        auto result = file;
+        result += ".path";
+        return result;
+    }
+
+    void savePath() {
+        std::ofstream out(pathFile(), std::ios::binary);
+        out << path.end << ' ' << path.reach << '\n';
+        for (auto const& [step, down] : path.events) out << step << ' ' << down << '\n';
+    }
+
+    void loadPath() {
+        path = {};
+        margin = 120;
+        fails = 0;
+        std::ifstream in(pathFile());
+        if (!(in >> path.end >> path.reach)) return;
+        int step; bool down;
+        while (in >> step >> down) path.events.push_back({step, down});
+    }
+
+    // an attempt from the start is over: keep it if it beat the path, otherwise give the AI more room
+    void judgePath(float x, bool finished) {
+        if (!fromStart) return;
+        if (finished || x > path.reach + 15.f) {
+            path = {current, finished ? 100000000 : tick, x};
+            margin = finished ? 0 : 120;
+            fails = 0;
+            savePath();
+        } else if (++fails % 15 == 0) {
+            margin = std::min(std::max(margin * 2, 60), path.end);
+        }
+    }
+
     void button(GJBaseGameLayer* layer, bool down) {
         holding = down;
         layer->handleButton(down, 1, true);
@@ -408,6 +538,9 @@ namespace zero {
 
 class $modify(GJBaseGameLayer) {
     void handleButton(bool down, int button, bool isPlayer1) {
+        if (zero::fromStart && button == 1 && isPlayer1) {
+            zero::current.push_back({zero::inStep ? zero::tick - 1 : zero::tick, down});
+        }
         if (zero::teaching && button == 1 && isPlayer1) {
             zero::userDown = down;
             if (down) zero::userPressed = true;
@@ -437,7 +570,24 @@ class $modify(GJBaseGameLayer) {
             }
             // after switching back on, wait for the next respawn
             if (!zero::paused) zero::watchJump(player);
-            if (!zero::paused && zero::tick % zero::whole("reaction-ticks") == 0) {
+            if (!zero::paused) zero::watchMotion(player);
+            if (zero::tick == 0) zero::fromStart = player->getPositionX() < 50.f;
+
+            // replay the proven part of the path, then hand over to the AI
+            zero::following = !zero::paused && !zero::teaching && zero::fromStart
+                && zero::flag("follow-path") && zero::tick < zero::path.end - zero::margin;
+            if (zero::following) {
+                while (zero::next < zero::path.events.size() && zero::path.events[zero::next].first <= zero::tick) {
+                    zero::button(this, zero::path.events[zero::next++].second);
+                }
+                // keep the boxes and lines up to date while replaying
+                if (zero::tick % 4 == 0 && zero::flag("show-sight")) {
+                    auto view = zero::look(m_objects, player, nullptr);
+                    zero::showSight(player, view.jumpHits, zero::holding, view.ahead, view.rise,
+                        view.holdHits, view.releaseHits, view.arcEnd);
+                }
+            }
+            if (!zero::paused && !zero::following && zero::tick % zero::whole("reaction-ticks") == 0) {
                 float x = player->getPositionX();
                 if (std::abs(x - zero::lastX) > 0.5f) zero::direction = x > zero::lastX ? 1.f : -1.f;
                 zero::lastX = x;
@@ -497,10 +647,12 @@ class $modify(GJBaseGameLayer) {
                 else if (zero::draw) zero::draw->clear();
                 }
             }
-            zero::tick++;
+            if (!isHalfTick) zero::tick++;
         }
 
+        zero::inStep = true;
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+        zero::inStep = false;
     }
 };
 
@@ -517,8 +669,10 @@ class $modify(ZeroPlayLayer, PlayLayer) {
         zero::file = std::filesystem::path(std::u8string(text.begin(), text.end()));
         zero::agent = std::make_unique<zero::Agent>();
         zero::agent->load(zero::file);
+        zero::loadPath();
         zero::bestPercent = 0.f;
         zero::arcs.clear();
+        zero::motions.clear();
         zero::orbs.clear();
         zero::met.clear();
 
@@ -552,6 +706,7 @@ class $modify(ZeroPlayLayer, PlayLayer) {
 
         // the anticheat spike calls this too
         if (!zero::agent || zero::paused || object == m_anticheatSpike || !m_isPracticeMode || !player->m_isDead) return;
+        zero::judgePath(player->getPositionX(), false);
         if (zero::teaching) {
             zero::agent->lessonOver(false, player->getPositionX());
             zero::waiting = false;
@@ -570,9 +725,11 @@ class $modify(ZeroPlayLayer, PlayLayer) {
 
     void levelComplete() {
         if (zero::agent && m_isPracticeMode && !zero::paused && zero::teaching) {
+            zero::judgePath(m_player1->getPositionX(), true);
             zero::agent->lessonOver(true, m_player1->getPositionX());
             zero::agent->save(zero::file);
         } else if (zero::agent && m_isPracticeMode && !zero::paused && zero::flag("enabled")) {
+            zero::judgePath(m_player1->getPositionX(), true);
             zero::agent->completed();
             zero::agent->save(zero::file);
             log::info("level completed on attempt {}", zero::agent->episodes);
@@ -589,9 +746,14 @@ class $modify(ZeroPlayLayer, PlayLayer) {
         zero::direction = 1.f;
         zero::lastX = 0.f;
         zero::flight = {};
+        zero::last = {};
         zero::met.clear();
         if (zero::agent) zero::agent->forget();
         PlayLayer::resetLevel();
+        // after the reset, so the game's own button release isn't recorded
+        zero::current.clear();
+        zero::next = 0;
+        zero::fromStart = false;
         this->status();
     }
 
@@ -659,6 +821,8 @@ class $modify(ZeroPause, PauseLayer) {
                 zero::agent = std::make_unique<zero::Agent>();
                 std::error_code error;
                 std::filesystem::remove(zero::file, error);
+                std::filesystem::remove(zero::pathFile(), error);
+                zero::path = {};
                 zero::bestPercent = 0.f;
                 zero::arcs.clear();
                 zero::orbs.clear();
