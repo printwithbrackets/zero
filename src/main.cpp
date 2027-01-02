@@ -8,7 +8,7 @@
 #include <memory>
 
 #include "agent.hpp"
-#include "shape.hpp"
+#include "shapes.hpp"
 
 using namespace geode::prelude;
 
