@@ -68,14 +68,16 @@ namespace zero {
         std::vector<std::pair<State, int>> run, proven;
         // dead ends: for a spot, bit 1 = "not pressing there dies", bit 2 = "pressing there dies"
         std::unordered_map<std::uint64_t, std::uint8_t> dead;
-        std::vector<std::pair<std::uint64_t, int>> trail;
+        struct Choice { std::uint64_t spot; int a; bool forced; };
+        std::vector<Choice> trail;
 
         // blame the last choice. if both choices at a spot die, the spot is hopeless,
         // so blame the choice that led into it, and so on backwards
         void backtrack() {
             for (auto it = trail.rbegin(); it != trail.rend(); ++it) {
-                auto& bits = dead[it->first];
-                bits |= 1 << it->second;
+                auto& bits = dead[it->spot];
+                bits |= 1 << it->a;
+                if (it->forced) bits |= 1 << (1 - it->a);   // the other choice was never an option here
                 if (bits != 3) return;
             }
             // everything looks impossible, so some mark must be wrong. start this memory over
@@ -195,14 +197,15 @@ namespace zero {
         }
 
         // returns 1 to press, 0 to leave the button up
-        int act(State const& s, float explore, float pressChance, std::uint64_t spot) {
+        int act(State const& s, float explore, float pressChance, std::uint64_t spot, int force = -1) {
             if (pending.size() == NSTEP) settle(&s);
             Hidden h;
             auto q = forward(net, s, h);
             int a = unit(rng) < explore ? unit(rng) < pressChance : q[1] > q[0];
             // never repeat a choice already known to die from this spot
             if (auto it = dead.find(spot); useMemory && it != dead.end() && it->second != 3 && (it->second & (1 << a))) a = 1 - a;
-            trail.push_back({spot, a});
+            if (force >= 0) a = force;
+            trail.push_back({spot, a, force >= 0});
             pending.push_back({s, a, ALIVE});
             if (run.size() < 20000) run.push_back({s, a});
             if (++decisions % 8 == 0) batch(4);
