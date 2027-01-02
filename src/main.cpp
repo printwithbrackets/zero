@@ -96,13 +96,29 @@ namespace zero {
         if (!draw) return;
         draw->clear();
         ccColor4F colors[3] = {{0.2f, 0.6f, 1.f, 1.f}, {1.f, 0.2f, 0.2f, 1.f}, {1.f, 0.9f, 0.1f, 1.f}};
-        for (auto const& [box, kind] : seen) {
-            CCPoint a{box.getMinX(), box.getMinY()}, b{box.getMaxX(), box.getMinY()},
-                c{box.getMaxX(), box.getMaxY()}, d{box.getMinX(), box.getMaxY()};
-            draw->drawSegment(a, b, 0.6f, colors[kind]);
-            draw->drawSegment(b, c, 0.6f, colors[kind]);
-            draw->drawSegment(c, d, 0.6f, colors[kind]);
-            draw->drawSegment(d, a, 0.6f, colors[kind]);
+        CCPoint origin = p->getPosition();
+        float flip = p->m_isUpsideDown ? -1.f : 1.f;
+        auto world = [&](float x, float y) { return CCPoint{origin.x + direction * x, origin.y + flip * y}; };
+        for (auto const& [shape, kind] : seen) {
+            std::vector<CCPoint> points;
+            float w = shape.right - shape.left, h = shape.high - shape.low;
+            if (shape.form == Shape::CIRCLE) {
+                for (int n = 0; n < 20; n++) {
+                    float angle = n * 6.2831853f / 20.f;
+                    points.push_back(world(shape.left + w / 2.f + std::cos(angle) * w / 2.f,
+                        shape.low + h / 2.f + std::sin(angle) * h / 2.f));
+                }
+            } else {
+                float xs[4] = {shape.left, shape.right, shape.right, shape.left};
+                float ys[4] = {shape.low, shape.low, shape.high, shape.high};
+                for (int n = 0; n < 4; n++) {
+                    // a slope leaves out the corner opposite its right angle
+                    bool opposite = (xs[n] == shape.left) == (shape.sx > 0.f) && (ys[n] == shape.low) == (shape.sy > 0.f);
+                    if (shape.form != Shape::SLOPE || !opposite) points.push_back(world(xs[n], ys[n]));
+                }
+            }
+            for (size_t n = 0; n < points.size(); n++)
+                draw->drawSegment(points[n], points[(n + 1) % points.size()], 0.6f, colors[kind]);
         }
         CCPoint from = p->getPosition();
         // white square over the player while it is pressing
@@ -186,8 +202,7 @@ namespace zero {
             view.ahead = std::max(0.f, arc.length - std::abs(from.x - flight.x));
             view.rise = (flight.y - from.y) * up;
         }
-        struct Box { float left, right, low, high; };
-        std::vector<Box> blocks, spikes;   // what the jump curve can land on or hit
+        std::vector<Shape> blocks, spikes;   // what the jump curve can land on or hit
         float floorGap = 135.f, ceilingGap = 135.f, otherHazard = 450.f;
 
         for (auto object : CCArrayExt<GameObject*>(objects)) {
@@ -205,30 +220,45 @@ namespace zero {
             float low = (box.getMinY() - from.y) * up, high = (box.getMaxY() - from.y) * up;
             if (low > high) std::swap(low, high);
 
+            Shape shape{left, right, low, high};
+            if (object->m_objectRadius > 0.f) {
+                // saw blades and other round hazards
+                float r = object->m_objectRadius * std::max(std::abs(object->getScaleX()), std::abs(object->getScaleY()));
+                float cx = (left + right) / 2.f, cy = (low + high) / 2.f;
+                shape = {cx - r, cx + r, cy - r, cy + r, Shape::CIRCLE};
+                left = shape.left; right = shape.right; low = shape.low; high = shape.high;
+            } else if (type == GameObjectType::Slope) {
+                // unturned, a slope's right angle is bottom right. apply its flips, then its rotation
+                float cx = object->isFlipX() ? -1.f : 1.f, cy = object->isFlipY() ? 1.f : -1.f;
+                int turns = (static_cast<int>(std::lround(object->getRotation() / 90.f)) % 4 + 4) % 4;
+                for (int n = 0; n < turns; n++) { float old = cx; cx = cy; cy = -old; }
+                shape.form = Shape::SLOPE;
+                shape.sx = cx * direction;
+                shape.sy = cy * up;
+            }
+
             int kind = 3;
             if (type == GameObjectType::Solid || type == GameObjectType::Slope) kind = 0;
             else if (type == GameObjectType::Hazard || type == GameObjectType::AnimatedHazard) kind = 1;
             else if (isOrb(type)) kind = 2;
 
             if (kind == 1 && arc.length > 0.f) {
-                auto touches = [&](float height) { return low < height + half && high > height - half; };
-                if (right > -half && left < 60.f + half && touches(0.f)) runHits = true;
-                if (left - half < arc.length + 30.f && right + half > arc.length && touches(0.f)) landHits = true;
+                if (shape.overlaps(-half, 60.f + half, -half, half)) runHits = true;
+                if (shape.overlaps(arc.length - half, arc.length + 30.f + half, -half, half)) landHits = true;
             }
 
             if (arc.length > 0.f && right > -30.f && left < 600.f) {
-                if (kind == 1) spikes.push_back({left, right, low, high});
-                else if (type == GameObjectType::Solid) blocks.push_back({left, right, low, high});
+                if (kind == 1) spikes.push_back(shape);
+                else if (kind == 0) blocks.push_back(shape);
             }
 
-            bool slopeBlock = type == GameObjectType::Slope;   // its box is too rough to judge
-            if (modeOf(p) == WAVE && (kind == 1 || (kind == 0 && !slopeBlock))) {
+            if (modeOf(p) == WAVE && (kind == 0 || kind == 1) && right > -15.f && left < 75.f) {
                 float size = p->m_vehicleSize < 1.f ? 3.f : 5.f;
-                float slope = p->m_vehicleSize < 1.f ? 2.f : 1.f;
-                float start = std::max(0.f, left - size), end = std::min(60.f, right + size);
-                if (start <= end) {
-                    if (low - size < slope * end && high + size > slope * start) view.holdHits = true;
-                    if (low - size < -slope * start && high + size > -slope * end) view.releaseHits = true;
+                float steep = p->m_vehicleSize < 1.f ? 2.f : 1.f;
+                for (float dx = 0.f; dx <= 60.f; dx += 3.f) {
+                    float rise = steep * dx;
+                    if (shape.overlaps(dx - size, dx + size, rise - size, rise + size)) view.holdHits = true;
+                    if (shape.overlaps(dx - size, dx + size, -rise - size, -rise + size)) view.releaseHits = true;
                 }
             }
 
@@ -256,14 +286,14 @@ namespace zero {
                 else if (kind == 2 && found.x < orb.x) orb = found;
             }
 
-            if (kind < 3 && right > -30.f && left < 450.f && high > -135.f && low < 135.f) seen.push_back({box, kind});
+            if (kind < 3 && right > -30.f && left < 450.f && high > -135.f && low < 135.f) seen.push_back({shape, kind});
 
             for (int c = 0; c < COLS; c++) {
                 float cell = -30.f + c * 30.f;
                 if (right <= cell || left >= cell + 30.f) continue;
                 for (int r = 0; r < ROWS; r++) {
                     float bottom = -135.f + r * 30.f;
-                    if (high <= bottom || low >= bottom + 30.f) continue;
+                    if (!shape.overlaps(cell, cell + 30.f, bottom, bottom + 30.f)) continue;
                     grid[(c * ROWS + r) * KINDS + kind] = 1;
                 }
             }
@@ -277,22 +307,28 @@ namespace zero {
                 float x = view.ahead + dx;
                 float height = view.rise + 4.f * arc.height * t * (1.f - t);
                 view.arcEnd = dx;
-                auto across = [&](Box const& b) { return x + half > b.left && x - half < b.right; };
+                float x0 = x - half, x1 = x + half;
 
                 bool landed = false;
                 if (t > 0.5f) {
-                    // coming down onto the top of a block, or back to the level's floor
-                    for (auto const& b : blocks)
-                        if (across(b) && before - half >= b.high - 9.f && height - half <= b.high) landed = true;
+                    // coming down onto a block or slope, or back to the level's floor
+                    for (auto const& b : blocks) {
+                        if (x1 <= b.left || x0 >= b.right || (b.form == Shape::SLOPE && b.sy > 0.f)) continue;
+                        float surface = std::max(b.top(x0), b.top(x1));
+                        float give = b.form == Shape::SLOPE ? 15.f : 9.f;
+                        if (before - half >= surface - give && height - half <= surface) landed = true;
+                    }
                     if (!p->m_isUpsideDown && from.y + height <= 105.f) landed = true;
                 }
                 if (landed) break;
 
                 for (auto const& b : spikes)
-                    if (across(b) && height + half > b.low && height - half < b.high) jumpHits = true;
-                // running into the side or underside of a block
-                for (auto const& b : blocks)
-                    if (across(b) && height + half > b.low + 5.f && height - half < b.high - 9.f) jumpHits = true;
+                    if (b.overlaps(x0, x1, height - half, height + half)) jumpHits = true;
+                // running into the side or underside of a block (slopes can be ridden up)
+                for (auto const& b : blocks) {
+                    if (b.form == Shape::SLOPE && b.sy < 0.f) continue;
+                    if (b.overlaps(x0, x1, height - half + 9.f, height + half - 5.f)) jumpHits = true;
+                }
                 if (jumpHits) break;
                 before = height;
             }
