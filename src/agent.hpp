@@ -65,7 +65,9 @@ namespace zero {
         std::deque<Pending> pending;
         std::deque<Step> memory, fatal;
         // moves from the furthest attempt, so a good click isn't lost after the next death
-        std::vector<std::pair<State, int>> run, proven;
+        std::vector<std::pair<State, int>> run, proven, lessons;
+        struct Shown { State s; int a; std::uint64_t spot; };
+        std::vector<Shown> lesson;   // what you are doing in this attempt
         // dead ends: for a spot, bit 1 = "not pressing there dies", bit 2 = "pressing there dies"
         std::unordered_map<std::uint64_t, std::uint8_t> dead;
         struct Choice { std::uint64_t spot; int a; bool forced; };
@@ -122,11 +124,12 @@ namespace zero {
                     for (int j = 0; j < HIDDEN; j++) grad[i * HIDDEN + j] += x * back[j];
                 }
             }
-            // practise the best attempt: the move it made there should beat the other one
-            if (!proven.empty()) {
-                std::uniform_int_distribution<size_t> good{0, proven.size() - 1};
+            // practise the best attempt and your lessons: the move made there should beat the other one
+            for (auto const* source : {&proven, &lessons}) {
+                if (source->empty()) continue;
+                std::uniform_int_distribution<size_t> good{0, source->size() - 1};
                 for (int n = 0; n < 12; n++) {
-                    auto const& [s, a] = proven[good(rng)];
+                    auto const& [s, a] = (*source)[good(rng)];
                     auto q = forward(net, s, h);
                     if (q[a] > q[1 - a] + 0.1f) continue;
                     Hidden back{};
@@ -232,8 +235,34 @@ namespace zero {
             return true;
         }
 
+        // teaching: remember what you did in a situation
+        void watch(State const& s, int a, std::uint64_t spot) {
+            if (lesson.size() < 20000) lesson.push_back({s, a, spot});
+        }
+
+        // your attempt ended. if you died, the last moves are the mistake, so drop them
+        void lessonOver(bool finished, float x) {
+            size_t keep = finished ? lesson.size() : lesson.size() > 10 ? lesson.size() - 10 : 0;
+            for (size_t i = 0; i < keep; i++) {
+                auto& shown = lesson[i];
+                // you proved this works, so the death memory must not forbid it
+                if (auto it = dead.find(shown.spot); it != dead.end()) it->second &= ~(1 << shown.a);
+                lessons.push_back({shown.s, shown.a});
+            }
+            if (lessons.size() > 6000) lessons.erase(lessons.begin(), lessons.end() - 6000);
+            lesson.clear();
+            if (keep == 0) return;
+            bestX = std::max(bestX, x);
+            // studying needs a few memories in the replay buffer
+            for (size_t i = 0; i < std::min<size_t>(keep, 200); i++) {
+                auto const& [s, a] = lessons[lessons.size() - 1 - i];
+                memory.push_back({s, a, ALIVE, State{}, 0.f});
+            }
+            for (int i = 0; i < 300; i++) batch(0);
+        }
+
         void completed() { proven = run; run.clear(); trail.clear(); finish(1.f); }
-        void forget() { pending.clear(); run.clear(); trail.clear(); }
+        void forget() { pending.clear(); run.clear(); trail.clear(); lesson.clear(); }
 
         void save(std::filesystem::path const& file) const {
             auto temp = file;
@@ -246,6 +275,11 @@ namespace zero {
                 std::uint32_t count = static_cast<std::uint32_t>(dead.size());
                 put(count);
                 for (auto const& [spot, bits] : dead) { put(spot); put(bits); }
+                put(static_cast<std::uint32_t>(lessons.size()));
+                for (auto const& [s, a] : lessons) {
+                    put(s.mode); put(a); put(static_cast<std::uint32_t>(s.on.size()));
+                    for (auto const& [i, v] : s.on) { put(i); put(v); }
+                }
                 if (!out) return;
             }
             std::error_code error;
@@ -269,6 +303,19 @@ namespace zero {
                 std::uint64_t spot = 0; std::uint8_t bits = 0;
                 get(spot); get(bits);
                 if (in) dead[spot] = bits;
+            }
+            std::uint32_t shown = 0;
+            get(shown);
+            for (std::uint32_t n = 0; in && n < shown && n < 6000; n++) {
+                State s; int a = 0; std::uint32_t size = 0;
+                get(s.mode); get(a); get(size);
+                if (!in || size > INPUTS || s.mode < 0 || s.mode >= MODES || a < 0 || a > 1) break;
+                for (std::uint32_t k = 0; in && k < size; k++) {
+                    std::uint16_t i = 0; float v = 0.f;
+                    get(i); get(v);
+                    if (i < INPUTS) s.on.push_back({i, v});
+                }
+                if (in) lessons.push_back({s, a});
             }
         }
     };
