@@ -89,7 +89,7 @@ namespace zero {
 
     // drawn on screen so you can check what it is actually looking at
     CCDrawNode* draw = nullptr;
-    std::vector<std::pair<CCRect, int>> seen;
+    std::vector<std::pair<Shape, int>> seen;
 
     void showSight(PlayerObject* p, bool jumpHits, bool pressing, float ahead, float rise,
         bool holdHits, bool releaseHits, float arcEnd) {
