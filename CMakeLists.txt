@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-project(zero VERSION 0.1.0)
+project(zero VERSION 0.2.0)
 
 add_library(${PROJECT_NAME} SHARED src/main.cpp)
 
