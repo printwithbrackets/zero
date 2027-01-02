@@ -8,7 +8,7 @@
     },
     "id": "codetax.zero",
     "name": "Zero",
-    "version": "v0.3.0",
+    "version": "v0.3.1",
     "developer": "codetax",
     "description": "An AI using the Reinforcement Learning method plays GD",
     "settings": {
@@ -89,6 +89,18 @@
             "name": "Avoid red paths",
             "description": "Cube: don't jump into a red curve. Wave: take the green line.",
             "default": true
+        },
+        "skip-fake-orbs": {
+            "type": "bool",
+            "name": "Test for fake orbs",
+            "description": "If it keeps dying after an orb, try ignoring that orb.",
+            "default": true
+        },
+        "teach": {
+            "type": "bool",
+            "name": "Teach mode",
+            "description": "You play in practice mode and Zero learns from you.",
+            "default": false
         }
     }
 }
