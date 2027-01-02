@@ -1,5 +1,5 @@
 {
-    "geode": "6.1.0",
+    "geode": "6.2.0",
     "gd": {
         "win": "2.2091",
         "mac": "2.2091",
@@ -8,7 +8,7 @@
     },
     "id": "codetax.zero",
     "name": "Zero",
-    "version": "v0.2.0",
+    "version": "v0.3.0",
     "developer": "codetax",
     "description": "An AI using the Reinforcement Learning method plays GD",
     "settings": {
@@ -83,6 +83,12 @@
             "default": 48,
             "min": 0,
             "max": 128
+        },
+        "no-red-jumps": {
+            "type": "bool",
+            "name": "Avoid red paths",
+            "description": "Cube: don't jump into a red curve. Wave: take the green line.",
+            "default": true
         }
     }
 }
