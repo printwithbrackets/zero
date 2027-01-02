@@ -85,7 +85,8 @@ namespace zero {
     CCDrawNode* draw = nullptr;
     std::vector<std::pair<CCRect, int>> seen;
 
-    void showSight(PlayerObject* p, bool jumpHits, bool pressing) {
+    void showSight(PlayerObject* p, bool jumpHits, bool pressing, float ahead, float rise,
+        bool holdHits, bool releaseHits) {
         if (!draw) return;
         draw->clear();
         ccColor4F colors[3] = {{0.2f, 0.6f, 1.f, 1.f}, {1.f, 0.2f, 0.2f, 1.f}, {1.f, 0.9f, 0.1f, 1.f}};
@@ -100,11 +101,23 @@ namespace zero {
         CCPoint from = p->getPosition();
         // white square over the player while it is pressing
         if (pressing) draw->drawDot(from, 5.f, {1.f, 1.f, 1.f, 1.f});
+        if (modeOf(p) == WAVE) {
+            // the wave moves in straight diagonals: 45 degrees, steeper when mini
+            float slope = p->m_vehicleSize < 1.f ? 2.f : 1.f;
+            float flip = p->m_isUpsideDown ? -1.f : 1.f;
+            for (int side : {1, -1}) {
+                bool hits = side > 0 ? holdHits : releaseHits;
+                ccColor4F color = hits ? ccColor4F{1.f, 0.1f, 0.1f, 1.f} : ccColor4F{0.2f, 1.f, 0.3f, 1.f};
+                draw->drawSegment(from, CCPoint{from.x + direction * 60.f, from.y + flip * side * slope * 60.f}, 0.8f, color);
+            }
+        }
         if (modeOf(p) != CUBE) return;
         Arc arc = arcs[arcKey(p)];
         if (arc.length <= 0.f) return;
         float up = p->m_isUpsideDown ? -1.f : 1.f;
-        ccColor4F color = jumpHits ? ccColor4F{1.f, 0.4f, 0.f, 1.f} : ccColor4F{0.2f, 1.f, 0.3f, 1.f};
+        ccColor4F color = jumpHits ? ccColor4F{1.f, 0.1f, 0.1f, 1.f} : ccColor4F{0.2f, 1.f, 0.3f, 1.f};
+        // while holding in mid-air, this is the next jump, starting where it will land
+        from = CCPoint{from.x + direction * ahead, from.y + up * rise};
         CCPoint last = from;
         for (int n = 1; n <= 12; n++) {
             float t = n / 12.f;
@@ -118,6 +131,8 @@ namespace zero {
         State state;
         bool orbClose = false;
         bool jumpHits = false;
+        float ahead = 0.f, rise = 0.f;   // where the jump being judged would start
+        bool holdHits = false, releaseHits = false;   // wave paths
     };
 
     View look(CCArray* objects, PlayerObject* p, PlayerObject* second) {
@@ -130,6 +145,10 @@ namespace zero {
         Arc arc = modeOf(p) == CUBE ? arcs[arcKey(p)] : Arc{};
         float half = p->m_vehicleSize < 1.f ? 9.f : 15.f;
         bool runHits = false, jumpHits = false, landHits = false;
+        if (holding && flight.active && !p->m_isOnGround && arc.length > 0.f) {
+            view.ahead = std::max(0.f, arc.length - std::abs(from.x - flight.x));
+            view.rise = (flight.y - from.y) * up;
+        }
         float floorGap = 135.f, ceilingGap = 135.f, otherHazard = 450.f;
 
         for (auto object : CCArrayExt<GameObject*>(objects)) {
@@ -155,12 +174,23 @@ namespace zero {
                 auto touches = [&](float height) { return low < height + half && high > height - half; };
                 if (right > -half && left < 60.f + half && touches(0.f)) runHits = true;
                 // would a jump started now pass through this hazard?
-                float from_ = std::max(0.f, left - half), to = std::min(arc.length, right + half);
+                float from_ = std::max(0.f, left - view.ahead - half), to = std::min(arc.length, right - view.ahead + half);
                 for (int n = 0; from_ <= to && n <= 4; n++) {
                     float t = (from_ + (to - from_) * n / 4.f) / arc.length;
-                    if (touches(4.f * arc.height * t * (1.f - t))) jumpHits = true;
+                    if (touches(view.rise + 4.f * arc.height * t * (1.f - t))) jumpHits = true;
                 }
                 if (left - half < arc.length + 30.f && right + half > arc.length && touches(0.f)) landHits = true;
+            }
+
+            bool slopeBlock = type == GameObjectType::Slope;   // its box is too rough to judge
+            if (modeOf(p) == WAVE && (kind == 1 || (kind == 0 && !slopeBlock))) {
+                float size = p->m_vehicleSize < 1.f ? 3.f : 5.f;
+                float slope = p->m_vehicleSize < 1.f ? 2.f : 1.f;
+                float start = std::max(0.f, left - size), end = std::min(60.f, right + size);
+                if (start <= end) {
+                    if (low - size < slope * end && high + size > slope * start) view.holdHits = true;
+                    if (low - size < -slope * start && high + size > -slope * end) view.releaseHits = true;
+                }
             }
 
             if (kind == 2 && right > -30.f && left < 60.f && high > -90.f && low < 90.f) view.orbClose = true;
@@ -216,6 +246,10 @@ namespace zero {
             s.set(i++, seen ? 1.f - n.x / 450.f : 0.f);
             s.set(i++, seen ? n.low / 135.f : 0.f);
             s.set(i++, seen ? n.high / 135.f : 0.f);
+        }
+        if (s.mode == WAVE) {
+            s.set(GRID + 28, view.releaseHits ? 1.f : 0.f);
+            s.set(GRID + 29, view.holdHits ? 1.f : 0.f);
         }
         if (second) {
             s.set(i, 1.f);
@@ -296,7 +330,7 @@ class $modify(GJBaseGameLayer) {
                 bool flying = mode == zero::SHIP || mode == zero::UFO || mode == zero::WAVE || mode == zero::SWING;
                 // the robot's jump height depends on how long the button stays down
                 bool canAct = flying || player->m_isOnGround || view.orbClose
-                    || (mode == zero::ROBOT && zero::holding);
+                    || ((mode == zero::ROBOT || mode == zero::CUBE) && zero::holding);
                 // in these modes what matters is the click itself, not holding
                 bool clicks = mode == zero::BALL || mode == zero::UFO || mode == zero::SPIDER
                     || mode == zero::SWING || view.orbClose;
@@ -308,12 +342,20 @@ class $modify(GJBaseGameLayer) {
                         zero::number("frontier-randomness"), zero::number("frontier-start"));
                     zero::agent->useMemory = zero::flag("death-memory");
                     zero::agent->training = zero::whole("training");
-                    press = zero::agent->act(view.state, explore, pressChance, zero::spotOf(player)) == 1;
+                    // -1 means the network chooses
+                    int force = -1;
+                    if (zero::flag("no-red-jumps")) {
+                        if (mode == zero::CUBE && view.jumpHits && !view.orbClose) force = 0;
+                        // wave: if exactly one path crashes, take the other
+                        if (mode == zero::WAVE && view.holdHits != view.releaseHits) force = view.holdHits ? 0 : 1;
+                    }
+                    press = zero::agent->act(view.state, explore, pressChance, zero::spotOf(player), force) == 1;
                 }
 
                 if (press && zero::holding && clicks) zero::button(this, false);
                 if (press != zero::holding) zero::button(this, press);
-                if (zero::flag("show-sight")) zero::showSight(player, view.jumpHits, zero::holding);
+                if (zero::flag("show-sight")) zero::showSight(player, view.jumpHits, zero::holding, view.ahead, view.rise,
+                    view.holdHits, view.releaseHits);
                 else if (zero::draw) zero::draw->clear();
             }
             zero::tick++;
